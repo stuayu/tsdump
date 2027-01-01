@@ -26,8 +26,13 @@
 #include "utils/path.h"
 
 static int flg_set_no_fileout = 0;
+static int flg_no_cache = 0;
 
-#define FILEOUT_BLOCK_SIZE	1024*1024
+#define FILEOUT_BLOCK_SIZE	(1024*1024)
+/* FILE_FLAG_NO_BUFFERING requires sector aligned buffers, offsets and sizes.
+   4096 satisfies both 512e and 4Kn disks. */
+#define NOCACHE_ALIGN		4096
+#define NOCACHE_PREALLOC	(64*1024*1024)
 
 typedef struct {
 #ifdef TSD_PLATFORM_MSVC
@@ -35,8 +40,12 @@ typedef struct {
 	HANDLE fh;
 	OVERLAPPED ol;
 	uint8_t writebuf[FILEOUT_BLOCK_SIZE];
+	uint8_t *buf;			/* writebuf, or a page aligned buffer with --no-cache */
 	int written_bytes;
 	int write_bytes;
+	int no_cache;
+	int buffered_bytes;		/* no_cache: bytes held in buf (write_bytes + carried tail) */
+	int64_t allocated;		/* no_cache: preallocated file size */
 #else
 	int fd;
 #endif
@@ -160,7 +169,7 @@ static int nonblock_write(file_output_stat_t *fos)
 			break;
 		}
 
-		if ( !WriteFile(fos->fh, &fos->writebuf[fos->written_bytes], (DWORD)remain, &written, &(fos->ol)) ) {
+		if ( !WriteFile(fos->fh, &fos->buf[fos->written_bytes], (DWORD)remain, &written, &(fos->ol)) ) {
 			if ((errnum = GetLastError()) == ERROR_IO_PENDING) {
 				/* do nothing */
 			} else {
@@ -220,6 +229,80 @@ static int check_io_status(file_output_stat_t *fos, int wait_mode)
 	return fos->write_busy;
 }
 
+static int64_t current_offset(const file_output_stat_t *fos)
+{
+	LARGE_INTEGER ofs;
+	ofs.HighPart = fos->ol.OffsetHigh;
+	ofs.LowPart = fos->ol.Offset;
+	return ofs.QuadPart;
+}
+
+/* Reserve space in large steps so that parallel recordings do not fragment each other.
+   NTFS releases the unused reservation when the file is closed. */
+static void preallocate(file_output_stat_t *fos, int64_t required)
+{
+	FILE_ALLOCATION_INFO info;
+
+	if (required <= fos->allocated) {
+		return;
+	}
+	info.AllocationSize.QuadPart = (required / NOCACHE_PREALLOC + 1) * NOCACHE_PREALLOC;
+	if (SetFileInformationByHandle(fos->fh, FileAllocationInfo, &info, sizeof(info))) {
+		fos->allocated = info.AllocationSize.QuadPart;
+	} else {
+		fos->allocated = INT64_MAX; /* not supported by the file system: give up */
+	}
+}
+
+/* Write the aligned part of the data and carry the rest over to the next call */
+static void write_nocache(file_output_stat_t *fos, const uint8_t *data, int size)
+{
+	int carry = fos->buffered_bytes - fos->write_bytes;
+
+	memmove(fos->buf, &fos->buf[fos->write_bytes], carry);
+	memcpy(&fos->buf[carry], data, size);
+	fos->buffered_bytes = carry + size;
+	fos->write_bytes = fos->buffered_bytes / NOCACHE_ALIGN * NOCACHE_ALIGN;
+	fos->written_bytes = 0;
+	if (fos->write_bytes > 0) {
+		preallocate(fos, current_offset(fos) + fos->write_bytes);
+		fos->write_busy = 1;
+		nonblock_write(fos);
+	}
+}
+
+/* Write the carried tail padded to the alignment, then cut the file to its real length */
+static void close_nocache(file_output_stat_t *fos)
+{
+	int tail, padded;
+	int64_t length;
+	FILE_END_OF_FILE_INFO eof;
+
+	while (fos->write_busy) {
+		check_io_status(fos, TRUE);
+	}
+
+	tail = fos->buffered_bytes - fos->write_bytes;
+	length = current_offset(fos) + tail;
+	if (tail > 0) {
+		padded = (tail + NOCACHE_ALIGN - 1) / NOCACHE_ALIGN * NOCACHE_ALIGN;
+		memmove(fos->buf, &fos->buf[fos->write_bytes], tail);
+		memset(&fos->buf[tail], 0, padded - tail);
+		fos->write_bytes = padded;
+		fos->written_bytes = 0;
+		fos->write_busy = 1;
+		nonblock_write(fos);
+		while (fos->write_busy) {
+			check_io_status(fos, TRUE);
+		}
+	}
+
+	eof.EndOfFile.QuadPart = length;
+	if (!SetFileInformationByHandle(fos->fh, FileEndOfFileInfo, &eof, sizeof(eof))) {
+		output_message(MSG_SYSERROR, L"ファイル長の設定に失敗しました: %s", fos->fn);
+	}
+}
+
 #else
 
 static int nonblock_write(file_output_stat_t *fos, const uint8_t *buf, int write_bytes)
@@ -263,7 +346,7 @@ static void *hook_pgoutput_create(void *param, const TSDCHAR *fname, const progi
 		FILE_SHARE_READ,
 		NULL,
 		CREATE_NEW,
-		FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+		FILE_FLAG_OVERLAPPED | (flg_no_cache ? FILE_FLAG_NO_BUFFERING : FILE_FLAG_SEQUENTIAL_SCAN),
 		NULL
 	);
 
@@ -283,6 +366,21 @@ static void *hook_pgoutput_create(void *param, const TSDCHAR *fname, const progi
 #ifdef TSD_PLATFORM_MSVC
 	fos->write_busy = 0;
 	fos->fh = fh;
+	fos->write_bytes = 0;
+	fos->written_bytes = 0;
+	fos->buffered_bytes = 0;
+	fos->allocated = 0;
+	fos->no_cache = flg_no_cache;
+	fos->buf = fos->writebuf;
+	if (fos->no_cache) {
+		fos->buf = (uint8_t*)VirtualAlloc(NULL, FILEOUT_BLOCK_SIZE + NOCACHE_ALIGN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+		if (!fos->buf) {
+			output_message(MSG_SYSERROR, L"書き込みバッファを確保できません(VirtualAlloc): %s", fname);
+			CloseHandle(fh);
+			free(fos);
+			return NULL;
+		}
+	}
 	memset(&(fos->ol), 0, sizeof(OVERLAPPED));
 #else
 	fos->fd = fd;
@@ -308,7 +406,11 @@ static int hook_pgoutput(void *pstat, const uint8_t *buf, const size_t size)
 		output_message(MSG_ERROR, TSD_TEXT("ファイルIOが完了しないうちに新たなファイルIOを発行しました"));
 		assert(0); // should never come here
 	}
-	memcpy(fos->writebuf, buf, size);
+	if (fos->no_cache) {
+		write_nocache(fos, buf, (int)size);
+		return 1;
+	}
+	memcpy(fos->buf, buf, size);
 	fos->write_busy = 1;
 	fos->write_bytes = (int)size;
 	fos->written_bytes = 0;
@@ -343,12 +445,17 @@ static void hook_pgoutput_close(void *pstat, const proginfo_t *final_pi)
 	}
 
 #ifdef TSD_PLATFORM_MSVC
-	if (fos->write_busy) {
+	if (fos->no_cache) {
+		close_nocache(fos);
+	} else if (fos->write_busy) {
 		output_message(MSG_WARNING, TSD_TEXT("IOが完了しないうちにファイルを閉じようとしました"));
 		CancelIo(fos->fh);
 		check_io_status(fos, TRUE);
 	}
 	CloseHandle(fos->fh);
+	if (fos->no_cache) {
+		VirtualFree(fos->buf, 0, MEM_RELEASE);
+	}
 #else
 	close(fos->fd);
 #endif
@@ -387,8 +494,16 @@ static const TSDCHAR *set_no_fileout(const TSDCHAR* param)
 	return NULL;
 }
 
+static const TSDCHAR *set_no_cache(const TSDCHAR* param)
+{
+	UNREF_ARG(param);
+	flg_no_cache = 1;
+	return NULL;
+}
+
 static cmd_def_t cmds[] = {
 	{ TSD_TEXT("--no-fileout"), TSD_TEXT("ファイルを出力しない"), 0, set_no_fileout },
+	{ TSD_TEXT("--no-cache"), TSD_TEXT("ファイルキャッシュを使わずに書き込む (Windows のみ)"), 0, set_no_cache },
 	{ NULL },
 };
 
